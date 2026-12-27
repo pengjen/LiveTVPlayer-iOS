@@ -1,0 +1,22 @@
+name: LiveTVPlayer
+options:
+  bundleIdPrefix: com.livetv
+  deploymentTarget:
+    iOS: "16.0"
+targets:
+  LiveTVPlayer:
+    type: application
+    platform: iOS
+    deploymentTarget: "16.0"
+    sources:
+      - path: LiveTVPlayer
+    info:
+      path: LiveTVPlayer/Info.plist
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.livetv.player
+        TARGETED_DEVICE_FAMILY: "1,2"
+        SWIFT_VERSION: "5.0"
+        MARKETING_VERSION: "1.0"
+        CURRENT_PROJECT_VERSION: "1"
+        GENERATE_INFOPLIST_FILE: NO
