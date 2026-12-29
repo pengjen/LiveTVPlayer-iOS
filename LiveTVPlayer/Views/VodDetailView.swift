@@ -14,11 +14,15 @@ struct VodDetailView: View {
     @State private var groupIndex: Int = 0
     @State private var episodeIndex: Int = 0
     @State private var isFullscreen: Bool = false
+    @State private var triedGroupsCount: Int = 0
     @State private var speedIndex: Int = 0
     @State private var isFavorite: Bool = false
     @State private var isLoading: Bool = true
     @State private var errorMsg: String?
+    @State private var noticeBanner: String?
     @State private var endObserver: NSObjectProtocol?
+    @State private var failObserver: NSObjectProtocol?
+    @State private var statusObservation: NSKeyValueObservation?
 
     private let speeds: [Float] = [1.0, 1.25, 1.5, 2.0, 0.75]
 
@@ -71,6 +75,17 @@ struct VodDetailView: View {
                 if isLoading {
                     ProgressView().tint(.blue)
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
+                }
+
+                if let notice = noticeBanner {
+                    Text(notice)
+                        .font(.caption.bold())
+                        .foregroundColor(.white)
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 8)
+                        .background(Color.black.opacity(0.78))
+                        .cornerRadius(10)
+                        .padding(.top, 58)
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -165,7 +180,7 @@ struct VodDetailView: View {
         }
         .onDisappear {
             player.pause()
-            if let obs = endObserver { NotificationCenter.default.removeObserver(obs) }
+            cleanupObservers()
         }
     }
 
@@ -190,7 +205,12 @@ struct VodDetailView: View {
             detail = loaded
             isLoading = false
             if !loaded.playGroups.isEmpty {
-                let g = min(max(0, resumeGroup), loaded.playGroups.count - 1)
+                var g = min(max(0, resumeGroup), loaded.playGroups.count - 1)
+                if resumeGroup == 0 && !isDirectStreamGroup(loaded.playGroups[0]) {
+                    if let preferred = loaded.playGroups.firstIndex(where: { isDirectStreamGroup($0) }) {
+                        g = preferred
+                    }
+                }
                 let eps = loaded.playGroups[g].episodes
                 if !eps.isEmpty {
                     let e = min(max(0, resumeEpisode), eps.count - 1)
@@ -203,13 +223,24 @@ struct VodDetailView: View {
         }
     }
 
-    private func playEpisode(groupIdx: Int, epIdx: Int) {
+    private func isDirectStreamGroup(_ group: VodPlayGroup) -> Bool {
+        if group.from.lowercased().contains("m3u8") { return true }
+        let first = group.episodes.first?.url.components(separatedBy: "?").first?.lowercased() ?? ""
+        return first.hasSuffix(".m3u8") || first.hasSuffix(".mp4") ||
+            first.hasSuffix(".flv") || first.hasSuffix(".ts") || first.hasSuffix(".mkv")
+    }
+
+    private func playEpisode(groupIdx: Int, epIdx: Int, isFallback: Bool = false) {
         guard let groups = detail?.playGroups,
               groupIdx < groups.count,
               epIdx < groups[groupIdx].episodes.count else { return }
+        if !isFallback { triedGroupsCount = 0 }
         groupIndex = groupIdx
         episodeIndex = epIdx
         let ep = groups[groupIdx].episodes[epIdx]
+
+        // Automatically hide right-side menu and play fullscreen
+        isFullscreen = true
 
         if let d = detail {
             vodService.saveHistory(WatchHistoryItem(
@@ -227,8 +258,11 @@ struct VodDetailView: View {
             ))
         }
 
-        guard let url = URL(string: ep.url) else { return }
-        if let obs = endObserver { NotificationCenter.default.removeObserver(obs) }
+        guard let url = URL(string: ep.url) else {
+            tryNextPlayGroup()
+            return
+        }
+        cleanupObservers()
         let item = AVPlayerItem(url: url)
         endObserver = NotificationCenter.default.addObserver(
             forName: .AVPlayerItemDidPlayToEndTime,
@@ -239,8 +273,52 @@ struct VodDetailView: View {
                 playEpisode(groupIdx: groupIdx, epIdx: epIdx + 1)
             }
         }
+        failObserver = NotificationCenter.default.addObserver(
+            forName: .AVPlayerItemFailedToPlayToEndTime,
+            object: item,
+            queue: .main
+        ) { _ in
+            tryNextPlayGroup()
+        }
+        statusObservation = item.observe(\.status, options: [.new]) { observedItem, _ in
+            if observedItem.status == .failed {
+                DispatchQueue.main.async {
+                    tryNextPlayGroup()
+                }
+            }
+        }
         player.replaceCurrentItem(with: item)
         player.play()
         player.rate = speeds[speedIndex]
+    }
+
+    private func tryNextPlayGroup() {
+        guard let groups = detail?.playGroups, !groups.isEmpty else { return }
+        if triedGroupsCount + 1 < groups.count {
+            triedGroupsCount += 1
+            let nextIdx = (groupIndex + 1) % groups.count
+            let nextGroup = groups[nextIdx]
+            if !nextGroup.episodes.isEmpty {
+                let safeEp = min(episodeIndex, nextGroup.episodes.count - 1)
+                showNotice("無法播放目前片源，自動切換至：\(nextGroup.from)")
+                playEpisode(groupIdx: nextIdx, epIdx: safeEp, isFallback: true)
+                return
+            }
+        }
+        showNotice("所有片源皆無法播放")
+    }
+
+    private func showNotice(_ text: String) {
+        noticeBanner = text
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2.8) {
+            if noticeBanner == text { noticeBanner = nil }
+        }
+    }
+
+    private func cleanupObservers() {
+        if let obs = endObserver { NotificationCenter.default.removeObserver(obs); endObserver = nil }
+        if let obs = failObserver { NotificationCenter.default.removeObserver(obs); failObserver = nil }
+        statusObservation?.invalidate()
+        statusObservation = nil
     }
 }
