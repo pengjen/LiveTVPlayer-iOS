@@ -14,12 +14,26 @@ struct VodDetailView: View {
     @State private var groupIndex: Int = 0
     @State private var episodeIndex: Int = 0
     @State private var isFullscreen: Bool = false
+    @State private var showTopOverlay: Bool = true
+    @State private var showQuickBar: Bool = false
     @State private var triedGroupsCount: Int = 0
     @State private var speedIndex: Int = 0
     @State private var isFavorite: Bool = false
     @State private var isLoading: Bool = true
     @State private var errorMsg: String?
     @State private var noticeBanner: String?
+
+    // Resume prompt state
+    @State private var showResumePrompt: Bool = false
+    @State private var resumeCountdown: Int = 5
+    @State private var resumeTargetGroup: Int = 0
+    @State private var resumeTargetEp: Int = 0
+    @State private var resumeTargetSec: Double = 0
+    @State private var resumePromptLabel: String = ""
+    @State private var resumeTimer: Timer?
+    @State private var progressTimer: Timer?
+    @State private var hideOverlayWorkItem: DispatchWorkItem?
+
     @State private var endObserver: NSObjectProtocol?
     @State private var failObserver: NSObjectProtocol?
     @State private var statusObservation: NSKeyValueObservation?
@@ -29,63 +43,180 @@ struct VodDetailView: View {
     var body: some View {
         HStack(spacing: 0) {
             // Left: Video Player
-            ZStack(alignment: .top) {
+            ZStack {
                 VideoPlayer(player: player)
                     .background(Color.black)
-
-                HStack(spacing: 10) {
-                    Button("← 返回") {
-                        if isFullscreen { isFullscreen = false } else { dismiss() }
+                    .onTapGesture {
+                        if isFullscreen {
+                            withAnimation(.easeInOut(duration: 0.2)) {
+                                showTopOverlay.toggle()
+                            }
+                            if showTopOverlay { scheduleHideTopOverlay() }
+                        }
                     }
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 6)
-                    .background(Color.black.opacity(0.6))
-                    .foregroundColor(.white)
-                    .cornerRadius(8)
 
-                    Text(playingTitle)
-                        .font(.subheadline.bold())
-                        .foregroundColor(.white)
-                        .lineLimit(1)
-
-                    Spacer()
-
-                    Button("\(String(format: "%.2g", speeds[speedIndex]))x") {
-                        speedIndex = (speedIndex + 1) % speeds.count
-                        player.rate = speeds[speedIndex]
-                    }
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 6)
-                    .background(Color.black.opacity(0.6))
-                    .foregroundColor(.cyan)
-                    .cornerRadius(8)
-
-                    Button {
-                        isFullscreen.toggle()
-                    } label: {
-                        Image(systemName: isFullscreen ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right")
+                // Top Overlay Controls (auto-hides in fullscreen)
+                if !isFullscreen || showTopOverlay {
+                    VStack {
+                        HStack(spacing: 10) {
+                            Button("← 返回") {
+                                if isFullscreen {
+                                    setFullscreen(false)
+                                } else {
+                                    dismiss()
+                                }
+                            }
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 6)
+                            .background(Color.black.opacity(0.65))
                             .foregroundColor(.white)
-                            .padding(8)
-                            .background(Color.black.opacity(0.6))
                             .cornerRadius(8)
+
+                            Text(playingTitle)
+                                .font(.subheadline.bold())
+                                .foregroundColor(.white)
+                                .lineLimit(1)
+
+                            Spacer()
+
+                            if isFullscreen {
+                                Button("選集 / 倍速") {
+                                    withAnimation { showQuickBar.toggle() }
+                                }
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 6)
+                                .background(Color.black.opacity(0.65))
+                                .foregroundColor(.white)
+                                .cornerRadius(8)
+                            }
+
+                            Button("\(String(format: "%.2g", speeds[speedIndex]))x") {
+                                speedIndex = (speedIndex + 1) % speeds.count
+                                player.rate = speeds[speedIndex]
+                                scheduleHideTopOverlay()
+                            }
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 6)
+                            .background(Color.black.opacity(0.65))
+                            .foregroundColor(.cyan)
+                            .cornerRadius(8)
+
+                            Button {
+                                setFullscreen(!isFullscreen)
+                            } label: {
+                                Image(systemName: isFullscreen ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right")
+                                    .foregroundColor(.white)
+                                    .padding(8)
+                                    .background(Color.black.opacity(0.65))
+                                    .cornerRadius(8)
+                            }
+                        }
+                        .padding(12)
+                        Spacer()
                     }
                 }
-                .padding(12)
+
+                // Bottom Quick Bar in Fullscreen
+                if isFullscreen && showQuickBar, let groups = detail?.playGroups, groupIndex < groups.count {
+                    VStack {
+                        Spacer()
+                        VStack(alignment: .leading, spacing: 10) {
+                            HStack(spacing: 8) {
+                                Text("播放倍速：")
+                                    .font(.caption)
+                                    .foregroundColor(.gray)
+                                ForEach(Array(speeds.enumerated()), id: \.offset) { idx, spd in
+                                    Button("\(String(format: "%.2g", spd))x") {
+                                        speedIndex = idx
+                                        player.rate = spd
+                                    }
+                                    .font(.caption.bold())
+                                    .foregroundColor(speedIndex == idx ? .cyan : .white)
+                                    .padding(.horizontal, 10)
+                                    .padding(.vertical, 5)
+                                    .background(Color.white.opacity(speedIndex == idx ? 0.22 : 0.1))
+                                    .cornerRadius(8)
+                                }
+                                Spacer()
+                                Button("收起") { showQuickBar = false }
+                                    .font(.caption)
+                                    .foregroundColor(.gray)
+                            }
+
+                            ScrollView(.horizontal, showsIndicators: false) {
+                                HStack(spacing: 8) {
+                                    ForEach(Array(groups[groupIndex].episodes.enumerated()), id: \.element.id) { epIdx, ep in
+                                        let selected = epIdx == episodeIndex
+                                        Button(ep.name) {
+                                            showQuickBar = false
+                                            playEpisode(groupIdx: groupIndex, epIdx: epIdx, seekSec: 0, enterFullscreen: true)
+                                        }
+                                        .font(.caption.bold())
+                                        .foregroundColor(selected ? .cyan : .white)
+                                        .padding(.horizontal, 12)
+                                        .padding(.vertical, 7)
+                                        .background(selected ? Color.blue.opacity(0.28) : Color.white.opacity(0.12))
+                                        .cornerRadius(8)
+                                    }
+                                }
+                            }
+                        }
+                        .padding(14)
+                        .background(Color(red: 0.07, green: 0.09, blue: 0.13).opacity(0.92))
+                    }
+                }
+
+                // Resume Prompt Overlay
+                if showResumePrompt {
+                    VStack(spacing: 14) {
+                        Text(resumePromptLabel)
+                            .font(.headline)
+                            .foregroundColor(.white)
+                        HStack(spacing: 14) {
+                            Button("繼續播放 (\(resumeCountdown)s)") {
+                                triggerResume()
+                            }
+                            .font(.subheadline.bold())
+                            .foregroundColor(.cyan)
+                            .padding(.horizontal, 16)
+                            .padding(.vertical, 8)
+                            .background(Color.blue.opacity(0.28))
+                            .cornerRadius(8)
+
+                            Button("從頭開始") {
+                                stopResumeTimer()
+                                showResumePrompt = false
+                                playEpisode(groupIdx: groupIndex, epIdx: 0, seekSec: 0, enterFullscreen: true)
+                            }
+                            .font(.subheadline)
+                            .foregroundColor(.white)
+                            .padding(.horizontal, 16)
+                            .padding(.vertical, 8)
+                            .background(Color.white.opacity(0.14))
+                            .cornerRadius(8)
+                        }
+                    }
+                    .padding(22)
+                    .background(Color(red: 0.07, green: 0.09, blue: 0.13).opacity(0.92))
+                    .cornerRadius(14)
+                }
 
                 if isLoading {
                     ProgressView().tint(.blue)
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
                 }
 
                 if let notice = noticeBanner {
-                    Text(notice)
-                        .font(.caption.bold())
-                        .foregroundColor(.white)
-                        .padding(.horizontal, 14)
-                        .padding(.vertical, 8)
-                        .background(Color.black.opacity(0.78))
-                        .cornerRadius(10)
-                        .padding(.top, 58)
+                    VStack {
+                        Text(notice)
+                            .font(.caption.bold())
+                            .foregroundColor(.white)
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 8)
+                            .background(Color.black.opacity(0.78))
+                            .cornerRadius(10)
+                            .padding(.top, 58)
+                        Spacer()
+                    }
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -151,7 +282,7 @@ struct VodDetailView: View {
                                 ForEach(Array(episodes.enumerated()), id: \.element.id) { epIdx, ep in
                                     let selected = epIdx == episodeIndex
                                     Button(ep.name) {
-                                        playEpisode(groupIdx: groupIndex, epIdx: epIdx)
+                                        playEpisode(groupIdx: groupIndex, epIdx: epIdx, seekSec: 0, enterFullscreen: true)
                                     }
                                     .font(.caption)
                                     .foregroundColor(selected ? .blue : .white)
@@ -179,7 +310,10 @@ struct VodDetailView: View {
             await loadDetail()
         }
         .onDisappear {
+            saveCurrentPosition()
             player.pause()
+            stopResumeTimer()
+            progressTimer?.invalidate()
             cleanupObservers()
         }
     }
@@ -204,23 +338,78 @@ struct VodDetailView: View {
             )
             detail = loaded
             isLoading = false
-            if !loaded.playGroups.isEmpty {
-                var g = min(max(0, resumeGroup), loaded.playGroups.count - 1)
-                if resumeGroup == 0 && !isDirectStreamGroup(loaded.playGroups[0]) {
-                    if let preferred = loaded.playGroups.firstIndex(where: { isDirectStreamGroup($0) }) {
-                        g = preferred
-                    }
+            guard !loaded.playGroups.isEmpty else { return }
+
+            var g = min(max(0, resumeGroup), loaded.playGroups.count - 1)
+            if resumeGroup == 0 && !isDirectStreamGroup(loaded.playGroups[0]) {
+                if let preferred = loaded.playGroups.firstIndex(where: { isDirectStreamGroup($0) }) {
+                    g = preferred
                 }
+            }
+            groupIndex = g
+            setFullscreen(false)
+
+            if let saved = vodService.getHistoryItem(vodId: loaded.vodId, siteApi: loaded.siteApi),
+               saved.lastPositionSeconds > 5 || saved.lastEpisodeIndex > 0 {
+                let hg = min(max(0, saved.lastPlayGroupIndex), loaded.playGroups.count - 1)
+                let heps = loaded.playGroups[hg].episodes
+                let he = min(max(0, saved.lastEpisodeIndex), max(0, heps.count - 1))
+                startResumeCountdown(group: hg, ep: he, epName: saved.lastEpisodeName, sec: saved.lastPositionSeconds)
+            } else if resumeEpisode > 0 {
                 let eps = loaded.playGroups[g].episodes
                 if !eps.isEmpty {
                     let e = min(max(0, resumeEpisode), eps.count - 1)
-                    playEpisode(groupIdx: g, epIdx: e)
+                    playEpisode(groupIdx: g, epIdx: e, seekSec: 0, enterFullscreen: true)
                 }
             }
         } catch {
             isLoading = false
             errorMsg = "載入詳情失敗：\(error.localizedDescription)"
         }
+    }
+
+    private func startResumeCountdown(group: Int, ep: Int, epName: String, sec: Double) {
+        resumeTargetGroup = group
+        resumeTargetEp = ep
+        resumeTargetSec = sec
+        let timeStr = sec > 0 ? " \(formatSeconds(sec))" : ""
+        resumePromptLabel = "上次觀看到「\(epName)」\(timeStr)"
+        resumeCountdown = 5
+        showResumePrompt = true
+
+        stopResumeTimer()
+        resumeTimer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { _ in
+            Task { @MainActor in
+                if !showResumePrompt {
+                    stopResumeTimer()
+                    return
+                }
+                if resumeCountdown <= 1 {
+                    triggerResume()
+                } else {
+                    resumeCountdown -= 1
+                }
+            }
+        }
+    }
+
+    private func triggerResume() {
+        stopResumeTimer()
+        showResumePrompt = false
+        playEpisode(groupIdx: resumeTargetGroup, epIdx: resumeTargetEp, seekSec: resumeTargetSec, enterFullscreen: true)
+    }
+
+    private func stopResumeTimer() {
+        resumeTimer?.invalidate()
+        resumeTimer = nil
+    }
+
+    private func formatSeconds(_ totalSec: Double) -> String {
+        let s = max(0, Int(totalSec))
+        let h = s / 3600
+        let m = (s % 3600) / 60
+        let sec = s % 60
+        return h > 0 ? String(format: "%d:%02d:%02d", h, m, sec) : String(format: "%02d:%02d", m, sec)
     }
 
     private func isDirectStreamGroup(_ group: VodPlayGroup) -> Bool {
@@ -230,32 +419,26 @@ struct VodDetailView: View {
             first.hasSuffix(".flv") || first.hasSuffix(".ts") || first.hasSuffix(".mkv")
     }
 
-    private func playEpisode(groupIdx: Int, epIdx: Int, isFallback: Bool = false) {
+    private func playEpisode(groupIdx: Int, epIdx: Int, seekSec: Double = 0, enterFullscreen: Bool = true, isFallback: Bool = false) {
         guard let groups = detail?.playGroups,
               groupIdx < groups.count,
               epIdx < groups[groupIdx].episodes.count else { return }
         if !isFallback { triedGroupsCount = 0 }
+        stopResumeTimer()
+        showResumePrompt = false
+
         groupIndex = groupIdx
         episodeIndex = epIdx
         let ep = groups[groupIdx].episodes[epIdx]
 
-        // Automatically hide right-side menu and play fullscreen
-        isFullscreen = true
+        if enterFullscreen {
+            setFullscreen(true)
+        }
 
-        if let d = detail {
-            vodService.saveHistory(WatchHistoryItem(
-                vodId: d.vodId,
-                siteKey: d.siteKey,
-                siteApi: d.siteApi,
-                siteType: d.siteType,
-                name: d.name,
-                pic: d.pic,
-                remarks: d.remarks,
-                lastEpisodeName: ep.name,
-                lastPlayGroupIndex: groupIdx,
-                lastEpisodeIndex: epIdx,
-                updatedAt: Date().timeIntervalSince1970
-            ))
+        saveCurrentPosition(overrideEpisodeName: ep.name, overrideSec: seekSec)
+        progressTimer?.invalidate()
+        progressTimer = Timer.scheduledTimer(withTimeInterval: 5.0, repeats: true) { _ in
+            Task { @MainActor in saveCurrentPosition() }
         }
 
         guard let url = URL(string: ep.url) else {
@@ -270,7 +453,7 @@ struct VodDetailView: View {
             queue: .main
         ) { _ in
             if epIdx + 1 < groups[groupIdx].episodes.count {
-                playEpisode(groupIdx: groupIdx, epIdx: epIdx + 1)
+                playEpisode(groupIdx: groupIdx, epIdx: epIdx + 1, seekSec: 0, enterFullscreen: isFullscreen)
             }
         }
         failObserver = NotificationCenter.default.addObserver(
@@ -288,8 +471,59 @@ struct VodDetailView: View {
             }
         }
         player.replaceCurrentItem(with: item)
+        if seekSec > 0 {
+            player.seek(to: CMTime(seconds: seekSec, preferredTimescale: 1))
+        }
         player.play()
         player.rate = speeds[speedIndex]
+    }
+
+    private func saveCurrentPosition(overrideEpisodeName: String? = nil, overrideSec: Double? = nil) {
+        guard let d = detail,
+              let groups = detail?.playGroups,
+              groupIndex < groups.count,
+              episodeIndex < groups[groupIndex].episodes.count else { return }
+        let ep = groups[groupIndex].episodes[episodeIndex]
+        let curSec = overrideSec ?? max(0, player.currentTime().seconds.isFinite ? player.currentTime().seconds : 0)
+        vodService.saveHistory(WatchHistoryItem(
+            vodId: d.vodId,
+            siteKey: d.siteKey,
+            siteApi: d.siteApi,
+            siteType: d.siteType,
+            name: d.name,
+            pic: d.pic,
+            remarks: d.remarks,
+            lastEpisodeName: overrideEpisodeName ?? ep.name,
+            lastPlayGroupIndex: groupIndex,
+            lastEpisodeIndex: episodeIndex,
+            lastPositionSeconds: curSec,
+            updatedAt: Date().timeIntervalSince1970
+        ))
+    }
+
+    private func setFullscreen(_ fullscreen: Bool) {
+        isFullscreen = fullscreen
+        if fullscreen {
+            showTopOverlay = true
+            scheduleHideTopOverlay()
+        } else {
+            hideOverlayWorkItem?.cancel()
+            showTopOverlay = true
+            showQuickBar = false
+        }
+    }
+
+    private func scheduleHideTopOverlay() {
+        hideOverlayWorkItem?.cancel()
+        let item = DispatchWorkItem {
+            if isFullscreen {
+                withAnimation(.easeOut(duration: 0.25)) {
+                    showTopOverlay = false
+                }
+            }
+        }
+        hideOverlayWorkItem = item
+        DispatchQueue.main.asyncAfter(deadline: .now() + 3.5, execute: item)
     }
 
     private func tryNextPlayGroup() {
@@ -301,7 +535,7 @@ struct VodDetailView: View {
             if !nextGroup.episodes.isEmpty {
                 let safeEp = min(episodeIndex, nextGroup.episodes.count - 1)
                 showNotice("無法播放目前片源，自動切換至：\(nextGroup.from)")
-                playEpisode(groupIdx: nextIdx, epIdx: safeEp, isFallback: true)
+                playEpisode(groupIdx: nextIdx, epIdx: safeEp, seekSec: 0, enterFullscreen: isFullscreen, isFallback: true)
                 return
             }
         }

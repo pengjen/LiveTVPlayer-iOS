@@ -96,6 +96,10 @@ final class VodService: ObservableObject {
         if let d = try? JSONEncoder().encode(history) { defaults.set(d, forKey: keyHistory) }
     }
 
+    func getHistoryItem(vodId: String, siteApi: String) -> WatchHistoryItem? {
+        history.first { $0.vodId == vodId && $0.siteApi == siteApi }
+    }
+
     func deleteHistory(_ item: WatchHistoryItem) {
         history.removeAll { $0.id == item.id }
         if let d = try? JSONEncoder().encode(history) { defaults.set(d, forKey: keyHistory) }

@@ -105,5 +105,6 @@ struct WatchHistoryItem: Identifiable, Codable, Equatable {
     let lastEpisodeName: String
     let lastPlayGroupIndex: Int
     let lastEpisodeIndex: Int
+    var lastPositionSeconds: Double = 0
     let updatedAt: TimeInterval
 }
