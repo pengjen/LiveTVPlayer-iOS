@@ -23,6 +23,8 @@ struct HomeView: View {
             }
         }
         .background(Color(red: 0.043, green: 0.055, blue: 0.078).ignoresSafeArea())
+        .statusBarHidden(true)
+        .persistentSystemOverlays(.hidden)
     }
 
     private var modeSelectionView: some View {

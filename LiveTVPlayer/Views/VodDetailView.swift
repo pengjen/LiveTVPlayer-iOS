@@ -1,5 +1,5 @@
 import SwiftUI
-import AVKit
+import AVFoundation
 
 struct VodDetailView: View {
     @EnvironmentObject var vodService: VodService
@@ -11,10 +11,15 @@ struct VodDetailView: View {
 
     @State private var detail: VodItem?
     @State private var player = AVPlayer()
+    @State private var isPlaying: Bool = false
+    @State private var currentSec: Double = 0
+    @State private var durationSec: Double = 0
+    @State private var isSeeking: Bool = false
+
     @State private var groupIndex: Int = 0
     @State private var episodeIndex: Int = 0
     @State private var isFullscreen: Bool = false
-    @State private var showTopOverlay: Bool = true
+    @State private var showControls: Bool = true
     @State private var showQuickBar: Bool = false
     @State private var triedGroupsCount: Int = 0
     @State private var speedIndex: Int = 0
@@ -32,7 +37,8 @@ struct VodDetailView: View {
     @State private var resumePromptLabel: String = ""
     @State private var resumeTimer: Timer?
     @State private var progressTimer: Timer?
-    @State private var hideOverlayWorkItem: DispatchWorkItem?
+    @State private var hideControlsWorkItem: DispatchWorkItem?
+    @State private var timeObserverToken: Any?
 
     @State private var endObserver: NSObjectProtocol?
     @State private var failObserver: NSObjectProtocol?
@@ -42,33 +48,42 @@ struct VodDetailView: View {
 
     var body: some View {
         HStack(spacing: 0) {
-            // Left: Video Player
+            // Left: Custom AVPlayerSurface + Unified HUD
             ZStack {
-                VideoPlayer(player: player)
-                    .background(Color.black)
+                AVPlayerSurface(player: player)
+                    .ignoresSafeArea()
+
+                // Tap anywhere on video to toggle controls
+                Color.clear
+                    .contentShape(Rectangle())
                     .onTapGesture {
-                        if isFullscreen {
-                            withAnimation(.easeInOut(duration: 0.2)) {
-                                showTopOverlay.toggle()
-                            }
-                            if showTopOverlay { scheduleHideTopOverlay() }
+                        if showQuickBar {
+                            withAnimation { showQuickBar = false }
+                            return
+                        }
+                        withAnimation(.easeInOut(duration: 0.2)) {
+                            showControls.toggle()
+                        }
+                        if showControls && isFullscreen && isPlaying {
+                            scheduleHideControls()
                         }
                     }
 
-                // Top Overlay Controls (auto-hides in fullscreen)
-                if !isFullscreen || showTopOverlay {
-                    VStack {
+                // Unified Player Controls (Top Bar + Center Play/Pause/Seek + Bottom Progress)
+                if !isFullscreen || showControls {
+                    VStack(spacing: 0) {
+                        // Top Bar
                         HStack(spacing: 10) {
-                            Button("← 返回") {
+                            Button(isFullscreen ? "← 返回選集" : "← 返回") {
                                 if isFullscreen {
                                     setFullscreen(false)
                                 } else {
                                     dismiss()
                                 }
                             }
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 6)
-                            .background(Color.black.opacity(0.65))
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 7)
+                            .background(Color.black.opacity(0.72))
                             .foregroundColor(.white)
                             .cornerRadius(8)
 
@@ -82,22 +97,23 @@ struct VodDetailView: View {
                             if isFullscreen {
                                 Button("選集 / 倍速") {
                                     withAnimation { showQuickBar.toggle() }
+                                    hideControlsWorkItem?.cancel()
                                 }
-                                .padding(.horizontal, 10)
-                                .padding(.vertical, 6)
-                                .background(Color.black.opacity(0.65))
+                                .padding(.horizontal, 12)
+                                .padding(.vertical, 7)
+                                .background(Color.black.opacity(0.72))
                                 .foregroundColor(.white)
                                 .cornerRadius(8)
                             }
 
                             Button("\(String(format: "%.2g", speeds[speedIndex]))x") {
                                 speedIndex = (speedIndex + 1) % speeds.count
-                                player.rate = speeds[speedIndex]
-                                scheduleHideTopOverlay()
+                                if isPlaying { player.rate = speeds[speedIndex] }
+                                scheduleHideControlsIfNeeded()
                             }
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 6)
-                            .background(Color.black.opacity(0.65))
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 7)
+                            .background(Color.black.opacity(0.72))
                             .foregroundColor(.cyan)
                             .cornerRadius(8)
 
@@ -106,13 +122,90 @@ struct VodDetailView: View {
                             } label: {
                                 Image(systemName: isFullscreen ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right")
                                     .foregroundColor(.white)
-                                    .padding(8)
-                                    .background(Color.black.opacity(0.65))
+                                    .padding(9)
+                                    .background(Color.black.opacity(0.72))
                                     .cornerRadius(8)
                             }
                         }
-                        .padding(12)
+                        .padding(.horizontal, 16)
+                        .padding(.top, 14)
+
                         Spacer()
+
+                        // Center Play / Pause / -10s / +10s
+                        if !showResumePrompt && !isLoading {
+                            HStack(spacing: 36) {
+                                Button {
+                                    seekBy(-10)
+                                } label: {
+                                    Image(systemName: "gobackward.10")
+                                        .font(.system(size: 28, weight: .semibold))
+                                        .foregroundColor(.white)
+                                        .padding(14)
+                                        .background(Color.black.opacity(0.55))
+                                        .clipShape(Circle())
+                                }
+
+                                Button {
+                                    togglePlayPause()
+                                } label: {
+                                    Image(systemName: isPlaying ? "pause.fill" : "play.fill")
+                                        .font(.system(size: 36, weight: .bold))
+                                        .foregroundColor(.white)
+                                        .padding(20)
+                                        .background(Color.black.opacity(0.65))
+                                        .clipShape(Circle())
+                                }
+
+                                Button {
+                                    seekBy(10)
+                                } label: {
+                                    Image(systemName: "goforward.10")
+                                        .font(.system(size: 28, weight: .semibold))
+                                        .foregroundColor(.white)
+                                        .padding(14)
+                                        .background(Color.black.opacity(0.55))
+                                        .clipShape(Circle())
+                                }
+                            }
+                        }
+
+                        Spacer()
+
+                        // Bottom Seekbar
+                        if !showQuickBar && durationSec > 0 {
+                            HStack(spacing: 12) {
+                                Text(formatSeconds(currentSec))
+                                    .font(.caption.monospacedDigit())
+                                    .foregroundColor(.white)
+                                Slider(
+                                    value: Binding(
+                                        get: { currentSec },
+                                        set: { newVal in
+                                            isSeeking = true
+                                            currentSec = newVal
+                                        }
+                                    ),
+                                    in: 0...max(durationSec, 1),
+                                    onEditingChanged: { editing in
+                                        if !editing {
+                                            player.seek(to: CMTime(seconds: currentSec, preferredTimescale: 1))
+                                            isSeeking = false
+                                            scheduleHideControlsIfNeeded()
+                                        } else {
+                                            hideControlsWorkItem?.cancel()
+                                        }
+                                    }
+                                )
+                                .tint(.cyan)
+                                Text(formatSeconds(durationSec))
+                                    .font(.caption.monospacedDigit())
+                                    .foregroundColor(.gray)
+                            }
+                            .padding(.horizontal, 18)
+                            .padding(.vertical, 10)
+                            .background(Color.black.opacity(0.65))
+                        }
                     }
                 }
 
@@ -128,7 +221,7 @@ struct VodDetailView: View {
                                 ForEach(Array(speeds.enumerated()), id: \.offset) { idx, spd in
                                     Button("\(String(format: "%.2g", spd))x") {
                                         speedIndex = idx
-                                        player.rate = spd
+                                        if isPlaying { player.rate = spd }
                                     }
                                     .font(.caption.bold())
                                     .foregroundColor(speedIndex == idx ? .cyan : .white)
@@ -162,7 +255,7 @@ struct VodDetailView: View {
                             }
                         }
                         .padding(14)
-                        .background(Color(red: 0.07, green: 0.09, blue: 0.13).opacity(0.92))
+                        .background(Color(red: 0.07, green: 0.09, blue: 0.13).opacity(0.94))
                     }
                 }
 
@@ -305,8 +398,11 @@ struct VodDetailView: View {
             }
         }
         .background(Color.black.ignoresSafeArea())
+        .statusBarHidden(true)
+        .persistentSystemOverlays(.hidden)
         .task {
             isFavorite = vodService.isFavorite(vodId: vodItem.vodId, siteApi: vodItem.siteApi)
+            setupPeriodicTimeObserver()
             await loadDetail()
         }
         .onDisappear {
@@ -314,6 +410,10 @@ struct VodDetailView: View {
             player.pause()
             stopResumeTimer()
             progressTimer?.invalidate()
+            if let token = timeObserverToken {
+                player.removeTimeObserver(token)
+                timeObserverToken = nil
+            }
             cleanupObservers()
         }
     }
@@ -325,6 +425,40 @@ struct VodDetailView: View {
             return detail?.name ?? vodItem.name
         }
         return "\(detail?.name ?? vodItem.name) - \(groups[groupIndex].episodes[episodeIndex].name)"
+    }
+
+    private func setupPeriodicTimeObserver() {
+        let interval = CMTime(seconds: 0.5, preferredTimescale: 2)
+        timeObserverToken = player.addPeriodicTimeObserver(forInterval: interval, queue: .main) { time in
+            guard !isSeeking else { return }
+            let sec = time.seconds
+            if sec.isFinite { currentSec = max(0, sec) }
+            if let dur = player.currentItem?.duration.seconds, dur.isFinite, dur > 0 {
+                durationSec = dur
+            }
+            isPlaying = player.timeControlStatus == .playing
+        }
+    }
+
+    private func togglePlayPause() {
+        if isPlaying {
+            player.pause()
+            isPlaying = false
+            showControls = true
+            hideControlsWorkItem?.cancel()
+        } else {
+            player.play()
+            player.rate = speeds[speedIndex]
+            isPlaying = true
+            scheduleHideControlsIfNeeded()
+        }
+    }
+
+    private func seekBy(_ delta: Double) {
+        let target = max(0, currentSec + delta)
+        currentSec = target
+        player.seek(to: CMTime(seconds: target, preferredTimescale: 1))
+        scheduleHideControlsIfNeeded()
     }
 
     private func loadDetail() async {
@@ -476,6 +610,8 @@ struct VodDetailView: View {
         }
         player.play()
         player.rate = speeds[speedIndex]
+        isPlaying = true
+        scheduleHideControlsIfNeeded()
     }
 
     private func saveCurrentPosition(overrideEpisodeName: String? = nil, overrideSec: Double? = nil) {
@@ -504,25 +640,31 @@ struct VodDetailView: View {
     private func setFullscreen(_ fullscreen: Bool) {
         isFullscreen = fullscreen
         if fullscreen {
-            showTopOverlay = true
-            scheduleHideTopOverlay()
+            showControls = true
+            scheduleHideControlsIfNeeded()
         } else {
-            hideOverlayWorkItem?.cancel()
-            showTopOverlay = true
+            hideControlsWorkItem?.cancel()
+            showControls = true
             showQuickBar = false
         }
     }
 
-    private func scheduleHideTopOverlay() {
-        hideOverlayWorkItem?.cancel()
+    private func scheduleHideControlsIfNeeded() {
+        if isFullscreen {
+            scheduleHideControls()
+        }
+    }
+
+    private func scheduleHideControls() {
+        hideControlsWorkItem?.cancel()
         let item = DispatchWorkItem {
-            if isFullscreen {
+            if isFullscreen && isPlaying && !showQuickBar {
                 withAnimation(.easeOut(duration: 0.25)) {
-                    showTopOverlay = false
+                    showControls = false
                 }
             }
         }
-        hideOverlayWorkItem = item
+        hideControlsWorkItem = item
         DispatchQueue.main.asyncAfter(deadline: .now() + 3.5, execute: item)
     }
 
