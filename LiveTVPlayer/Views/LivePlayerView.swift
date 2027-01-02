@@ -23,6 +23,7 @@ struct LivePlayerView: View {
     @State private var hideWorkItem: DispatchWorkItem?
     @State private var hudWorkItem: DispatchWorkItem?
     @State private var failureObserver: NSObjectProtocol?
+    @State private var resolveTask: Task<Void, Never>?
 
     var body: some View {
         GeometryReader { geo in
@@ -316,10 +317,41 @@ struct LivePlayerView: View {
         playingChannel = ch
         store.saveLastChannel(sourceId: store.activeSource.id, category: ch.category, channel: ch.name)
 
-        guard urlIndex < ch.urls.count, let url = URL(string: ch.urls[urlIndex]) else { return }
+        guard urlIndex < ch.urls.count else { return }
+        let rawUrl = ch.urls[urlIndex]
+        resolveTask?.cancel()
+        showBriefHud()
+
+        if !YouTubeResolver.isYouTubeUrl(rawUrl) {
+            guard let url = URL(string: rawUrl) else {
+                tryNextBackupOrShowError()
+                return
+            }
+            startPlayback(url: url)
+            return
+        }
+
+        isLoading = true
+        statusMessage = "正在解析 YouTube 直播：\(ch.name)..."
+        resolveTask = Task {
+            do {
+                let hlsStr = try await YouTubeResolver.resolveLiveHlsUrl(rawUrl)
+                guard !Task.isCancelled, let hlsUrl = URL(string: hlsStr) else { return }
+                await MainActor.run {
+                    startPlayback(url: hlsUrl)
+                }
+            } catch {
+                guard !Task.isCancelled else { return }
+                await MainActor.run {
+                    tryNextBackupOrShowError()
+                }
+            }
+        }
+    }
+
+    private func startPlayback(url: URL) {
         isLoading = false
         statusMessage = nil
-        showBriefHud()
 
         if let obs = failureObserver {
             NotificationCenter.default.removeObserver(obs)
